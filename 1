@@ -1,0 +1,176 @@
+"""
+Бот-гадалка на Таро с использованием OpenAI через OpenRouter API.
+Позволяет пользователям получать персонализированные предсказания на основе расклада карт Таро.
+"""
+
+import random
+import asyncio
+import re
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from openai import OpenAI
+from datetime import datetime, timedelta
+
+# Конфигурация (замените на свои реальные ключи)
+OPENROUTER_API_KEY = 'your_openrouter_api_key_here'  # API ключ для OpenRouter
+BOT_TOKEN = 'your_telegram_bot_token_here'          # Токен Telegram бота
+
+# Инициализация клиентов
+bot = Bot(token=BOT_TOKEN)
+storage = MemoryStorage()
+dp = Dispatcher(storage=storage)
+
+# Инициализация клиента OpenAI с настройками для OpenRouter
+openai_client = OpenAI(
+    base_url="https://openrouter.ai/api/v1",  # Базовый URL OpenRouter API
+    api_key=OPENROUTER_API_KEY,
+)
+
+# Поддерживаемые модели для генерации предсказаний
+MODELS = [
+    "openrouter/horizon-alpha",    # Бесплатная модель
+    "z-ai/glm-4.5-air:free",      # Бесплатная модель
+    "moonshotai/kimi-k2:free"     # Бесплатная модель
+]
+
+# Колода Таро (22 старших аркана) с описаниями
+TAROT_CARDS = {
+    "0 Шут": "Новые начинания, спонтанность, свобода",
+    "I Маг": "Творчество, инициатива, сила воли",
+    # ... (остальные карты остаются без изменений)
+    "XXI Мир": "Завершение, целостность, гармония"
+}
+
+# Запасные предсказания на случай ошибки API
+FALLBACK_PREDICTIONS = [
+    "Карты указывают на период новых начинаний...",
+    # ... (остальные предсказания остаются без изменений)
+    "Сейчас время для завершения старых дел. Освободите место для нового."
+]
+
+# Список допустимых цветов для пользовательского ввода
+VALID_COLORS = [
+    "красный", "оранжевый", "желтый", 
+    # ... (остальные цвета остаются без изменений)
+    "оливковый"
+]
+
+# Запрещенные слова для фильтрации ввода
+BAD_WORDS = [
+    "бля", "хуй", "пизд", 
+    # ... (остальные слова остаются без изменений)
+    "манда"
+]
+
+class TarotState(StatesGroup):
+    """
+    Класс состояний FSM (Finite State Machine) для управления диалогом.
+    Определяет этапы взаимодействия с пользователем.
+    """
+    waiting_name = State()        # Ожидание ввода имени
+    waiting_birthdate = State()   # Ожидание ввода даты рождения
+    waiting_color = State()       # Ожидание ввода любимого цвета
+
+def is_valid_name(name: str) -> bool:
+    """
+    Проверяет корректность введенного имени.
+    Возвращает True если имя соответствует требованиям.
+    
+    Параметры:
+        name (str): Введенное имя пользователя
+        
+    Возвращает:
+        bool: Результат проверки
+    """
+    # Проверка длины имени
+    if len(name) < 2 or len(name) > 50:
+        return False
+    
+    # Проверка на кириллические символы
+    if not re.fullmatch(r'[а-яА-ЯёЁ\s-]+', name):
+        return False
+    
+    # Проверка на запрещенные слова
+    name_lower = name.lower()
+    return not any(word in name_lower for word in BAD_WORDS)
+
+# ... (остальные функции с аналогичными подробными комментариями)
+
+@dp.message(Command("start"))
+async def start_command(message: types.Message, state: FSMContext):
+    """
+    Обработчик команды /start.
+    Инициирует процесс гадания, запрашивая имя пользователя.
+    
+    Параметры:
+        message (types.Message): Входящее сообщение
+        state (FSMContext): Контекст состояния диалога
+    """
+    await state.set_state(TarotState.waiting_name)
+    await message.answer(
+        "✨ <b>Добро пожаловать в гадание на Таро!</b> ✨\n\n"
+        "Я помогу вам заглянуть в будущее и получить мудрый совет.\n\n"
+        "Для начала, как вас зовут? (Имя должно быть на кириллице и не содержать нецензурных слов)",
+        parse_mode='HTML'
+    )
+
+# ... (остальные хэндлеры с аналогичными подробными комментариями)
+
+async def generate_prediction(name: str, birthdate: str, color: str, spread: dict):
+    """
+    Генерирует персонализированное предсказание с помощью API.
+    Пробует разные модели до получения успешного ответа.
+    
+    Параметры:
+        name (str): Имя пользователя
+        birthdate (str): Дата рождения
+        color (str): Любимый цвет
+        spread (dict): Сгенерированный расклад карт
+        
+    Возвращает:
+        str: Сгенерированное предсказание или None при ошибке
+    """
+    # Формирование описания расклада
+    spread_desc = "\n".join([f"{pos}: {card[0]} - {card[1]}" for pos, card in spread.items()])
+    
+    # Формирование промта для нейросети
+    prompt = (
+        f"Сделай позитивное и мотивирующее предсказание на основе расклада Таро.\n"
+        f"Имя: {name}\nДата рождения: {birthdate}\nЛюбимый цвет: {color}\n\n"
+        f"Расклад:\n{spread_desc}\n\n"
+        "Предсказание должно быть добрым, вдохновляющим и содержать практический совет."
+    )
+    
+    # Попытка генерации через разные модели
+    for model in MODELS:
+        try:
+            response = openai_client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": "Ты мудрая гадалка, делающая точные и добрые предсказания."},
+                    {"role": "user", "content": prompt}
+                ],
+                max_tokens=500,
+                temperature=0.7
+            )
+            return response.choices[0].message.content
+        except Exception as e:
+            print(f"Ошибка в модели {model}: {str(e)[:100]}")
+    return None
+
+async def main():
+    """
+    Основная функция запуска бота.
+    Обрабатывает запуск и корректное завершение работы.
+    """
+    try:
+        print("🔮 Бот-гадалка запущен! Ожидаю запросов...")
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()  # Корректное закрытие сессии
+
+if __name__ == '__main__':
+    asyncio.run(main())  # Запуск асинхронного event loop
